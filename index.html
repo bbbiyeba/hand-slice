@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hand Slice</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0e14; overflow: hidden;
+    font-family: system-ui, "Segoe UI", sans-serif; color: #fff; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+  video { display: none; }
+  #status { position: fixed; left: 12px; bottom: 10px; font-size: 13px; opacity: .7;
+    background: rgba(0,0,0,.45); padding: 4px 10px; border-radius: 999px; }
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted></video>
+<canvas id="game"></canvas>
+<div id="status">Loading hand tracking…</div>
+
+<script type="module">
+// ---------- Settings you can tweak ----------
+const CFG = {
+  startLives: 3,
+  sliceSpeed: 0.35,     // how fast the fingertip must move to slice (screen-heights per second)
+  pinchOn: 0.2,         // thumb-to-index distance (relative to hand size) that counts as a pinch
+  pinchOff: 0.38,      // distance at which the pinch is released
+  smoothing: 0.35,      // 0 = no smoothing, closer to 1 = smoother but laggier
+  bombChance: 0.14,
+  starChance: 0.12,
+  showCamera: true,
+  maxHands: 2,
+};
+const MP_VERSION = "0.10.14";
+const MP_BASE = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}`;
+const MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+// ---------- Setup ----------
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const video = document.getElementById("cam");
+const statusEl = document.getElementById("status");
+let W = 0, H = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener("resize", resize); resize();
+
+const FRUITS = [
+  { e: "🍉", c: "#ff4d6d" }, { e: "🍊", c: "#ff9f1c" }, { e: "🍎", c: "#e63946" },
+  { e: "🍋", c: "#ffe45e" }, { e: "🥝", c: "#8ac926" }, { e: "🍑", c: "#ffb4a2" },
+  { e: "🍇", c: "#9d4edd" },
+];
+
+let state = "menu";            // menu | playing | over
+let score = 0, lives = CFG.startLives, best = 0;
+let objects = [], particles = [], halves = [], popups = [];
+let spawnTimer = 0, stateTime = 0, flash = 0;
+let trackerReady = false, cameraOk = false;
+const hands = new Map();        // key -> hand state
+
+try { best = Number(localStorage.getItem("handslice-best")) || 0; } catch {}
+
+// ---------- Hands (camera or mouse) ----------
+function getHand(key) {
+  let h = hands.get(key);
+  if (!h) {
+    h = { x: 0, y: 0, speed: 0, pinch: false, trail: [], lastT: 0, seen: 0, pts: null, fresh: true };
+    hands.set(key, h);
+  }
+  return h;
+}
+
+// Feed one new position sample for a hand. pinchRatio = thumb/index gap relative to hand size.
+function updateHand(key, x, y, pinchRatio, now, pts) {
+  const h = getHand(key);
+  if (h.fresh || now - h.seen > 300) {       // first sample or hand reappeared: no smoothing/jump
+    h.x = x; h.y = y; h.speed = 0; h.trail = []; h.fresh = false; h.lastT = now;
+  }
+  const px = h.x, py = h.y;
+  const a = key === "mouse" ? 0 : CFG.smoothing;
+  h.x = px * a + x * (1 - a);
+  h.y = py * a + y * (1 - a);
+  const dt = Math.max((now - h.lastT) / 1000, 1 / 120);
+  const inst = Math.hypot(h.x - px, h.y - py) / dt;
+  h.speed = h.speed * 0.5 + inst * 0.5;
+  h.lastT = now; h.seen = now; h.pts = pts || null;
+  h.trail.push({ x: h.x, y: h.y, t: now });
+
+  const was = h.pinch;
+  if (!was && pinchRatio < CFG.pinchOn) h.pinch = true;
+  else if (was && pinchRatio > CFG.pinchOff) h.pinch = false;
+
+  if (state === "playing" && h.speed > CFG.sliceSpeed * H) slice(px, py, h.x, h.y);
+  if (h.pinch && !was) onPinch(h.x, h.y);
+}
+
+// Mouse fallback: move = fingertip, click = pinch. Handy for testing without a camera.
+let mouseDown = false;
+canvas.addEventListener("pointermove", e => updateHand("mouse", e.clientX, e.clientY, mouseDown ? 0 : 1, performance.now()));
+canvas.addEventListener("pointerdown", e => { mouseDown = true; updateHand("mouse", e.clientX, e.clientY, 0, performance.now()); });
+window.addEventListener("pointerup", e => { mouseDown = false; updateHand("mouse", e.clientX, e.clientY, 1, performance.now()); });
+
+// Map a camera landmark (0..1, unmirrored) onto the screen, matching the mirrored "cover" video.
+function camToScreen(lm) {
+  const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+  const s = Math.max(W / vw, H / vh);
+  return { x: (W - vw * s) / 2 + (1 - lm.x) * vw * s, y: (H - vh * s) / 2 + lm.y * vh * s };
+}
+
+let landmarker = null, lastVideoTime = -1;
+async function initTracking() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    cameraOk = true;
+  } catch (err) {
+    statusEl.textContent = "No camera access (" + err.name + "). Mouse works: move to slice, click to pinch.";
+    return;
+  }
+  try {
+    const { HandLandmarker, FilesetResolver } = await import(`${MP_BASE}/vision_bundle.mjs`);
+    const files = await FilesetResolver.forVisionTasks(`${MP_BASE}/wasm`);
+    const opts = d => ({ baseOptions: { modelAssetPath: MODEL_URL, delegate: d },
+      runningMode: "VIDEO", numHands: CFG.maxHands });
+    try { landmarker = await HandLandmarker.createFromOptions(files, opts("GPU")); }
+    catch { landmarker = await HandLandmarker.createFromOptions(files, opts("CPU")); }
+    trackerReady = true;
+    statusEl.textContent = "Hand tracking on — show your hand to the camera";
+  } catch (err) {
+    console.error(err);
+    statusEl.textContent = "Hand tracking failed to load (" + err.message + "). Mouse still works.";
+  }
+}
+
+function track(now) {
+  if (!trackerReady || video.readyState < 2 || video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const res = landmarker.detectForVideo(video, now);
+  const used = new Set();
+  (res.landmarks || []).forEach((lms, i) => {
+    let key = res.handedness?.[i]?.[0]?.categoryName || "hand" + i;
+    if (used.has(key)) key += i;
+    used.add(key);
+    const pts = lms.map(camToScreen);
+    const tip = pts[8], thumb = pts[4];
+    const size = Math.hypot(pts[0].x - pts[9].x, pts[0].y - pts[9].y) || 1;
+    const ratio = Math.hypot(tip.x - thumb.x, tip.y - thumb.y) / size;
+    updateHand(key, tip.x, tip.y, ratio, now, pts);
+  });
+  if (used.size) statusEl.textContent = "Tracking " + used.size + " hand" + (used.size > 1 ? "s" : "");
+}
+
+// ---------- Game logic ----------
+function startGame() {
+  state = "playing"; stateTime = 0;
+  score = 0; lives = CFG.startLives;
+  objects = []; particles = []; halves = []; popups = []; spawnTimer = 0.6;
+}
+function endGame() {
+  state = "over"; stateTime = 0;
+  if (score > best) { best = score; try { localStorage.setItem("handslice-best", String(best)); } catch {} }
+}
+function loseLife() {
+  lives--; flash = 1;
+  if (lives <= 0) endGame();
+}
+
+function spawn() {
+  const roll = Math.random();
+  const type = roll < CFG.bombChance ? "bomb" : roll < CFG.bombChance + CFG.starChance ? "star" : "fruit";
+  const f = FRUITS[Math.floor(Math.random() * FRUITS.length)];
+  const r = Math.max(34, H * 0.06);
+  const g = H * 1.0;
+  const peak = H * (0.55 + Math.random() * 0.3);
+  const x = W * (0.15 + Math.random() * 0.7);
+  objects.push({
+    type, x, y: H + r, r,
+    vx: (W / 2 - x) * (0.2 + Math.random() * 0.5) / 1.6 + (Math.random() - 0.5) * W * 0.08,
+    vy: -Math.sqrt(2 * g * peak), g,
+    rot: Math.random() * 6.28, vr: (Math.random() - 0.5) * 4,
+    e: type === "bomb" ? "💣" : type === "star" ? "⭐" : f.e,
+    c: type === "bomb" ? "#ff3b30" : type === "star" ? "#ffd60a" : f.c,
+  });
+}
+
+function segDist(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+  const t = l2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) : 0;
+  return Math.hypot(px - (ax + dx * t), py - (ay + dy * t));
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * 6.28, s = (0.15 + Math.random() * 0.6) * H;
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 0.5 + Math.random() * 0.4, c: color, r: 3 + Math.random() * 5 });
+  }
+}
+function popup(x, y, text, color) { popups.push({ x, y, text, color, life: 0.9 }); }
+
+function slice(ax, ay, bx, by) {
+  for (const o of objects) {
+    if (o.dead || o.type === "star") continue;           // stars must be pinched, not sliced
+    if (segDist(o.x, o.y, ax, ay, bx, by) > o.r) continue;
+    o.dead = true;
+    if (o.type === "bomb") {
+      burst(o.x, o.y, "#ff3b30", 40); burst(o.x, o.y, "#ffffff", 15);
+      popup(o.x, o.y, "BOOM", "#ff3b30");
+      loseLife();
+    } else {
+      score++;
+      burst(o.x, o.y, o.c, 18);
+      popup(o.x, o.y, "+1", "#fff");
+      const ang = Math.atan2(by - ay, bx - ax);
+      for (const side of [-1, 1]) halves.push({ ...o, side, ang, dead: false,
+        vx: o.vx + Math.cos(ang + Math.PI / 2) * side * H * 0.18,
+        vy: o.vy + Math.sin(ang + Math.PI / 2) * side * H * 0.18, life: 1.2 });
+    }
+  }
+}
+
+function onPinch(x, y) {
+  if (state === "menu" || (state === "over" && stateTime > 1)) { startGame(); return; }
+  if (state !== "playing") return;
+  for (const o of objects) {
+    if (o.dead || o.type !== "star") continue;
+    if (Math.hypot(o.x - x, o.y - y) < o.r * 1.8) {
+      o.dead = true; score += 5;
+      burst(o.x, o.y, "#ffd60a", 26);
+      popup(o.x, o.y, "+5", "#ffd60a");
+    }
+  }
+}
+
+function update(dt, now) {
+  stateTime += dt;
+  flash = Math.max(0, flash - dt * 2.5);
+  for (const [k, h] of hands) {
+    h.trail = h.trail.filter(p => now - p.t < 180);
+    if (now - h.seen > 400) { h.speed = 0; h.pts = null; if (now - h.seen > 2000) hands.delete(k); }
+  }
+  if (state === "playing") {
+    spawnTimer -= dt;
+    if (spawnTimer <= 0) {
+      const n = 1 + (Math.random() < Math.min(0.5, score / 80) ? 1 : 0);
+      for (let i = 0; i < n; i++) spawn();
+      spawnTimer = Math.max(0.45, 1.3 - score * 0.012) * (0.7 + Math.random() * 0.6);
+    }
+  }
+  for (const o of objects) {
+    o.vy += o.g * dt; o.x += o.vx * dt; o.y += o.vy * dt; o.rot += o.vr * dt;
+    if (!o.dead && o.vy > 0 && o.y > H + o.r * 1.5) {
+      o.dead = true;
+      if (o.type === "fruit" && state === "playing") { popup(o.x, H - 40, "miss", "#ff6b6b"); loseLife(); }
+    }
+  }
+  objects = objects.filter(o => !o.dead);
+  for (const h of halves) { h.vy += h.g * dt; h.x += h.vx * dt; h.y += h.vy * dt; h.rot += h.vr * dt; h.life -= dt; }
+  halves = halves.filter(h => h.life > 0 && h.y < H + 200);
+  for (const p of particles) { p.vy += H * 0.9 * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
+  particles = particles.filter(p => p.life > 0);
+  for (const p of popups) { p.y -= 60 * dt; p.life -= dt; }
+  popups = popups.filter(p => p.life > 0);
+}
+
+// ---------- Drawing ----------
+function drawEmoji(e, x, y, r, rot) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+  ctx.font = `${r * 1.9}px "Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji",sans-serif`;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(e, 0, r * 0.08);
+  ctx.restore();
+}
+
+function draw(now) {
+  ctx.fillStyle = "#0b0e14"; ctx.fillRect(0, 0, W, H);
+  if (CFG.showCamera && cameraOk && video.readyState >= 2) {
+    const vw = video.videoWidth, vh = video.videoHeight, s = Math.max(W / vw, H / vh);
+    ctx.save(); ctx.globalAlpha = 0.35;
+    ctx.translate(W, 0); ctx.scale(-1, 1);
+    ctx.drawImage(video, (W - vw * s) / 2, (H - vh * s) / 2, vw * s, vh * s);
+    ctx.restore();
+  }
+
+  for (const o of objects) {
+    if (o.type === "star") {                       // ring hints "pinch me"
+      ctx.strokeStyle = "rgba(255,214,10,.7)"; ctx.lineWidth = 3; ctx.setLineDash([8, 8]);
+      ctx.beginPath(); ctx.arc(o.x, o.y, o.r * 1.25, 0, 6.28); ctx.stroke(); ctx.setLineDash([]);
+    }
+    drawEmoji(o.e, o.x, o.y, o.r, o.rot);
+  }
+  for (const h of halves) {                        // each half = the emoji clipped along the cut line
+    ctx.save(); ctx.globalAlpha = Math.min(1, h.life * 2);
+    ctx.translate(h.x, h.y); ctx.rotate(h.ang);
+    ctx.beginPath(); ctx.rect(-h.r * 1.5, h.side > 0 ? 0 : -h.r * 1.5, h.r * 3, h.r * 1.5); ctx.clip();
+    ctx.rotate(-h.ang);
+    drawEmoji(h.e, 0, 0, h.r, h.rot);
+    ctx.restore();
+  }
+  for (const p of particles) {
+    ctx.globalAlpha = Math.min(1, p.life * 2); ctx.fillStyle = p.c;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.28); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Hands
+  for (const h of hands.values()) {
+    if (now - h.seen > 400) continue;
+    if (h.pts) {
+      ctx.fillStyle = "rgba(255,255,255,.35)";
+      for (const p of h.pts) { ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, 6.28); ctx.fill(); }
+    }
+    const fast = h.speed > CFG.sliceSpeed * H;
+    if (h.trail.length > 1) {
+      ctx.lineCap = "round"; ctx.lineJoin = "round";
+      for (let i = 1; i < h.trail.length; i++) {
+        const k = i / h.trail.length;
+        ctx.strokeStyle = fast ? `rgba(120,220,255,${k})` : `rgba(255,255,255,${k * 0.35})`;
+        ctx.lineWidth = (fast ? 12 : 5) * k;
+        ctx.beginPath(); ctx.moveTo(h.trail[i - 1].x, h.trail[i - 1].y); ctx.lineTo(h.trail[i].x, h.trail[i].y); ctx.stroke();
+      }
+    }
+    ctx.fillStyle = h.pinch ? "#ffd60a" : fast ? "#78dcff" : "#fff";
+    ctx.beginPath(); ctx.arc(h.x, h.y, h.pinch ? 9 : 12, 0, 6.28); ctx.fill();
+    ctx.strokeStyle = h.pinch ? "#ffd60a" : "rgba(255,255,255,.5)"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(h.x, h.y, h.pinch ? 16 : 24, 0, 6.28); ctx.stroke();
+  }
+
+  for (const p of popups) {
+    ctx.globalAlpha = Math.min(1, p.life * 2); ctx.fillStyle = p.color;
+    ctx.font = "bold 30px system-ui,sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(p.text, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+
+  if (flash > 0) { ctx.fillStyle = `rgba(255,40,40,${flash * 0.35})`; ctx.fillRect(0, 0, W, H); }
+
+  // HUD
+  ctx.textBaseline = "top"; ctx.shadowColor = "rgba(0,0,0,.6)"; ctx.shadowBlur = 8;
+  ctx.fillStyle = "#fff"; ctx.textAlign = "left"; ctx.font = "bold 40px system-ui,sans-serif";
+  ctx.fillText(String(score), 24, 18);
+  ctx.font = "15px system-ui,sans-serif"; ctx.globalAlpha = 0.75;
+  ctx.fillText("best " + best, 26, 64); ctx.globalAlpha = 1;
+  ctx.textAlign = "right"; ctx.font = "30px system-ui,sans-serif";
+  for (let i = 0; i < CFG.startLives; i++) {       // lost lives stay visible, just dimmed
+    ctx.globalAlpha = i < CFG.startLives - lives ? 0.25 : 1;
+    ctx.fillText("❤️", W - 24 - (CFG.startLives - 1 - i) * 40, 20);
+  }
+  ctx.globalAlpha = 1;
+
+  if (state !== "playing") {
+    ctx.fillStyle = "rgba(5,8,14,.6)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#fff"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.font = "bold 64px system-ui,sans-serif";
+    ctx.fillText(state === "menu" ? "Hand Slice" : "Game over", W / 2, H * 0.3);
+    ctx.font = "22px system-ui,sans-serif";
+    const lines = state === "menu"
+      ? ["☝️  Swipe your index finger fast to slice fruit",
+         "🤏  Pinch on a ⭐ to grab it (+5)",
+         "💣  Don't slice bombs — and don't let fruit fall",
+         "", "Pinch (or click) to start"]
+      : ["Score " + score + "   ·   Best " + best, "",
+         stateTime > 1 ? "Pinch (or click) to play again" : ""];
+    lines.forEach((l, i) => ctx.fillText(l, W / 2, H * 0.44 + i * 38));
+  }
+  ctx.shadowBlur = 0;
+}
+
+// ---------- Main loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.05); last = now;
+  try { track(now); } catch (err) { console.error(err); }
+  update(dt, now);
+  draw(now);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+initTracking();
+
+// Exposed for tinkering in the browser console.
+window.game = { CFG, get state() { return state; }, get score() { return score; }, get lives() { return lives; }, get objects() { return objects; }, startGame };
+</script>
+</body>
+</html>
