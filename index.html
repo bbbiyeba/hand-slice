@@ -30,6 +30,13 @@ const CFG = {
   starChance: 0.12,
   showCamera: true,
   maxHands: 2,
+  maxJump: 0.3,         // a single-frame jump bigger than this (fraction of the screen) resets the hand instead of slicing
+  pinchCooldown: 200,   // ms after a pinch is released before slicing works again
+  startHold: 0.4,       // seconds to hold a pinch to start or restart
+  handLostPause: 1000,  // ms without a hand before the game pauses (camera only)
+  resumeDelay: 0.8,     // seconds of "Ready" after the hand comes back
+  comboMin: 3,          // fruit in one swipe needed for a combo bonus
+  comboGap: 150,        // ms without a position sample that ends a swipe (mouse stopped moving)
 };
 const MP_VERSION = "0.10.14";
 const MP_BASE = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}`;
@@ -60,6 +67,7 @@ let score = 0, lives = CFG.startLives, best = 0;
 let objects = [], particles = [], halves = [], popups = [];
 let spawnTimer = 0, stateTime = 0, flash = 0;
 let trackerReady = false, cameraOk = false;
+let startHold = 0, paused = false, resumeT = 0, nextHandId = 0;
 const hands = new Map();        // key -> hand state
 
 try { best = Number(localStorage.getItem("handslice-best")) || 0; } catch {}
@@ -68,7 +76,8 @@ try { best = Number(localStorage.getItem("handslice-best")) || 0; } catch {}
 function getHand(key) {
   let h = hands.get(key);
   if (!h) {
-    h = { x: 0, y: 0, speed: 0, pinch: false, trail: [], lastT: 0, seen: 0, pts: null, fresh: true };
+    h = { x: 0, y: 0, speed: 0, pinch: false, trail: [], lastT: 0, seen: 0, pts: null, fresh: true,
+      aiming: false, releasedAt: 0, combo: 0, comboX: 0, comboY: 0 };
     hands.set(key, h);
   }
   return h;
@@ -77,7 +86,9 @@ function getHand(key) {
 // Feed one new position sample for a hand. pinchRatio = thumb/index gap relative to hand size.
 function updateHand(key, x, y, pinchRatio, now, pts) {
   const h = getHand(key);
-  if (h.fresh || now - h.seen > 300) {       // first sample or hand reappeared: no smoothing/jump
+  const jump = key !== "mouse" && !h.fresh && Math.hypot(x - h.x, y - h.y) > CFG.maxJump * Math.max(W, H);
+  if (h.fresh || jump || now - h.seen > 300) { // first sample, tracking glitch or hand reappeared: no smoothing/slice
+    settleCombo(h);
     h.x = x; h.y = y; h.speed = 0; h.trail = []; h.fresh = false; h.lastT = now;
   }
   const px = h.x, py = h.y;
@@ -92,9 +103,11 @@ function updateHand(key, x, y, pinchRatio, now, pts) {
 
   const was = h.pinch;
   if (!was && pinchRatio < CFG.pinchOn) h.pinch = true;
-  else if (was && pinchRatio > CFG.pinchOff) h.pinch = false;
+  else if (was && pinchRatio > CFG.pinchOff) { h.pinch = false; h.releasedAt = now; }
 
-  if (state === "playing" && h.speed > CFG.sliceSpeed * H) slice(px, py, h.x, h.y);
+  // Closing in on a pinch, holding one, or just letting go: no slicing, so grabbing a star can't hit a bomb.
+  h.aiming = h.pinch || pinchRatio < CFG.pinchOff || now - h.releasedAt < CFG.pinchCooldown;
+  if (state === "playing" && !paused && resumeT <= 0 && !h.aiming && h.speed > CFG.sliceSpeed * H) slice(h, px, py, h.x, h.y);
   if (h.pinch && !was) onPinch(h.x, h.y);
 }
 
@@ -109,6 +122,17 @@ function camToScreen(lm) {
   const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
   const s = Math.max(W / vw, H / vh);
   return { x: (W - vw * s) / 2 + (1 - lm.x) * vw * s, y: (H - vh * s) / 2 + lm.y * vh * s };
+}
+
+// Hand labels (Left/Right) can flip between frames, so match each detection to the nearest recent hand instead.
+function matchHand(tip, used, now) {
+  let best = null, bestD = CFG.maxJump * Math.max(W, H);
+  for (const [k, h] of hands) {
+    if (k === "mouse" || used.has(k) || now - h.seen > 300) continue;
+    const d = Math.hypot(h.x - tip.x, h.y - tip.y);
+    if (d < bestD) { bestD = d; best = k; }
+  }
+  return best || "cam" + nextHandId++;
 }
 
 let landmarker = null, lastVideoTime = -1;
@@ -143,17 +167,16 @@ function track(now) {
   lastVideoTime = video.currentTime;
   const res = landmarker.detectForVideo(video, now);
   const used = new Set();
-  (res.landmarks || []).forEach((lms, i) => {
-    let key = res.handedness?.[i]?.[0]?.categoryName || "hand" + i;
-    if (used.has(key)) key += i;
-    used.add(key);
+  (res.landmarks || []).forEach(lms => {
     const pts = lms.map(camToScreen);
     const tip = pts[8], thumb = pts[4];
+    const key = matchHand(tip, used, now);
+    used.add(key);
     const size = Math.hypot(pts[0].x - pts[9].x, pts[0].y - pts[9].y) || 1;
     const ratio = Math.hypot(tip.x - thumb.x, tip.y - thumb.y) / size;
     updateHand(key, tip.x, tip.y, ratio, now, pts);
   });
-  if (used.size) statusEl.textContent = "Tracking " + used.size + " hand" + (used.size > 1 ? "s" : "");
+  statusEl.textContent = used.size ? "Tracking " + used.size + " hand" + (used.size > 1 ? "s" : "") : "Hand tracking on — show your hand to the camera";
 }
 
 // ---------- Game logic ----------
@@ -161,6 +184,8 @@ function startGame() {
   state = "playing"; stateTime = 0;
   score = 0; lives = CFG.startLives;
   objects = []; particles = []; halves = []; popups = []; spawnTimer = 0.6;
+  paused = false; resumeT = 0;
+  for (const h of hands.values()) h.combo = 0;
 }
 function endGame() {
   state = "over"; stateTime = 0;
@@ -201,9 +226,17 @@ function burst(x, y, color, n) {
     particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 0.5 + Math.random() * 0.4, c: color, r: 3 + Math.random() * 5 });
   }
 }
-function popup(x, y, text, color) { popups.push({ x, y, text, color, life: 0.9 }); }
+function popup(x, y, text, color, big) { popups.push({ x, y, text, color, life: big ? 1.3 : 0.9, big }); }
 
-function slice(ax, ay, bx, by) {
+function settleCombo(h) {
+  if (h.combo >= CFG.comboMin && state === "playing") {
+    score += h.combo;
+    popup(h.comboX, h.comboY - 50, `Combo x${h.combo}  +${h.combo}`, "#78dcff", true);
+  }
+  h.combo = 0;
+}
+
+function slice(h, ax, ay, bx, by) {
   for (const o of objects) {
     if (o.dead || o.type === "star") continue;           // stars must be pinched, not sliced
     if (segDist(o.x, o.y, ax, ay, bx, by) > o.r) continue;
@@ -211,11 +244,13 @@ function slice(ax, ay, bx, by) {
     if (o.type === "bomb") {
       burst(o.x, o.y, "#ff3b30", 40); burst(o.x, o.y, "#ffffff", 15);
       popup(o.x, o.y, "BOOM", "#ff3b30");
+      h.combo = 0;
       loseLife();
     } else {
       score++;
       burst(o.x, o.y, o.c, 18);
       popup(o.x, o.y, "+1", "#fff");
+      h.combo++; h.comboX = o.x; h.comboY = o.y;
       const ang = Math.atan2(by - ay, bx - ax);
       for (const side of [-1, 1]) halves.push({ ...o, side, ang, dead: false,
         vx: o.vx + Math.cos(ang + Math.PI / 2) * side * H * 0.18,
@@ -225,8 +260,7 @@ function slice(ax, ay, bx, by) {
 }
 
 function onPinch(x, y) {
-  if (state === "menu" || (state === "over" && stateTime > 1)) { startGame(); return; }
-  if (state !== "playing") return;
+  if (state !== "playing" || paused || resumeT > 0) return;
   for (const o of objects) {
     if (o.dead || o.type !== "star") continue;
     if (Math.hypot(o.x - x, o.y - y) < o.r * 1.8) {
@@ -242,8 +276,33 @@ function update(dt, now) {
   flash = Math.max(0, flash - dt * 2.5);
   for (const [k, h] of hands) {
     h.trail = h.trail.filter(p => now - p.t < 180);
-    if (now - h.seen > 400) { h.speed = 0; h.pts = null; if (now - h.seen > 2000) hands.delete(k); }
+    // A swipe lasts while the hand keeps moving at slicing speed; slowing down, aiming or stopping ends it.
+    if (h.combo && (h.speed < CFG.sliceSpeed * H || h.aiming || now - h.seen > CFG.comboGap)) settleCombo(h);
+    if (now - h.seen > 400) {
+      h.speed = 0; h.pts = null;
+      if (k !== "mouse" && now - h.seen > 2000) { settleCombo(h); hands.delete(k); }
+    }
   }
+
+  // Menu and game over: hold a pinch (or the mouse button) to start, so a stray pinch doesn't.
+  if (state !== "playing") {
+    const ready = state === "menu" || stateTime > 1;
+    let holding = false;
+    for (const [k, h] of hands) if (h.pinch && (k === "mouse" || now - h.seen < 400)) holding = true;
+    startHold = ready && holding ? startHold + dt : 0;
+    if (startHold >= CFG.startHold) { startHold = 0; startGame(); }
+  }
+
+  // Camera play: pause when no hand is visible, then give a moment to get ready.
+  if (state === "playing" && trackerReady) {
+    let seen = false;
+    for (const h of hands.values()) if (now - h.seen < CFG.handLostPause) seen = true;
+    if (!seen) paused = true;
+    else if (paused) { paused = false; resumeT = CFG.resumeDelay; }
+  }
+  if (paused) return;
+  if (resumeT > 0) { resumeT -= dt; return; }
+
   if (state === "playing") {
     spawnTimer -= dt;
     if (spawnTimer <= 0) {
@@ -309,13 +368,13 @@ function draw(now) {
   ctx.globalAlpha = 1;
 
   // Hands
-  for (const h of hands.values()) {
-    if (now - h.seen > 400) continue;
+  for (const [k, h] of hands) {
+    if (k !== "mouse" && now - h.seen > 400) continue;
     if (h.pts) {
       ctx.fillStyle = "rgba(255,255,255,.35)";
       for (const p of h.pts) { ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, 6.28); ctx.fill(); }
     }
-    const fast = h.speed > CFG.sliceSpeed * H;
+    const fast = h.speed > CFG.sliceSpeed * H && !h.aiming;
     if (h.trail.length > 1) {
       ctx.lineCap = "round"; ctx.lineJoin = "round";
       for (let i = 1; i < h.trail.length; i++) {
@@ -333,7 +392,7 @@ function draw(now) {
 
   for (const p of popups) {
     ctx.globalAlpha = Math.min(1, p.life * 2); ctx.fillStyle = p.color;
-    ctx.font = "bold 30px system-ui,sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.font = `bold ${p.big ? 40 : 30}px system-ui,sans-serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
     ctx.fillText(p.text, p.x, p.y);
   }
   ctx.globalAlpha = 1;
@@ -363,10 +422,21 @@ function draw(now) {
       ? ["☝️  Swipe your index finger fast to slice fruit",
          "🤏  Pinch on a ⭐ to grab it (+5)",
          "💣  Don't slice bombs — and don't let fruit fall",
-         "", "Pinch (or click) to start"]
+         "✨  Slice 3+ fruit in one swipe for a combo bonus",
+         "", "Pinch and hold (or click and hold) to start"]
       : ["Score " + score + "   ·   Best " + best, "",
-         stateTime > 1 ? "Pinch (or click) to play again" : ""];
+         stateTime > 1 ? "Pinch and hold (or click and hold) to play again" : ""];
     lines.forEach((l, i) => ctx.fillText(l, W / 2, H * 0.44 + i * 38));
+    if (startHold > 0) for (const h of hands.values()) if (h.pinch) {   // start-hold progress ring, above the overlay
+      ctx.strokeStyle = "#ffd60a"; ctx.lineWidth = 5; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.arc(h.x, h.y, 30, -Math.PI / 2, -Math.PI / 2 + 6.28 * Math.min(1, startHold / CFG.startHold)); ctx.stroke();
+    }
+  } else if (paused || resumeT > 0) {
+    ctx.fillStyle = "rgba(5,8,14,.55)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#fff"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.font = "bold 56px system-ui,sans-serif";
+    ctx.fillText(paused ? "Paused" : "Ready…", W / 2, H * 0.4);
+    if (paused) { ctx.font = "22px system-ui,sans-serif"; ctx.fillText("Show your hand to the camera", W / 2, H * 0.4 + 56); }
   }
   ctx.shadowBlur = 0;
 }
@@ -384,7 +454,7 @@ requestAnimationFrame(frame);
 initTracking();
 
 // Exposed for tinkering in the browser console.
-window.game = { CFG, get state() { return state; }, get score() { return score; }, get lives() { return lives; }, get objects() { return objects; }, startGame };
+window.game = { CFG, get state() { return state; }, get score() { return score; }, get lives() { return lives; }, get objects() { return objects; }, get paused() { return paused; }, startGame };
 </script>
 </body>
 </html>
