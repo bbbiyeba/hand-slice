@@ -1,11 +1,37 @@
 # Hand Slice
 
-A fruit-slicing game you play with your hands through the webcam. Hand tracking runs in the browser on your own device.
+A fruit slicing game you play with your hands through your webcam. No controller, no install.
 
-- Swipe your index finger fast to slice fruit (+1)
-- Pinch a star to grab it (+5)
-- Don't slice bombs, and don't let fruit fall
+**Play it here: https://bbbiyeba.github.io/hand-slice/** (Chrome or Edge, allow the camera when asked)
 
-## Run it
+## How to play
 
-Open `index.html` in Chrome or Edge and allow the camera. If the camera is blocked, run `python3 -m http.server 8000` in this folder and open http://localhost:8000.
+- **Start:** pinch your thumb and index finger and hold until the ring fills
+- **Slice:** swipe your index finger fast through fruit (+1 each)
+- **Combo:** slice several fruit in one swipe for a bonus
+- **Grab:** pinch on a star to catch it (+5)
+- **Avoid:** bombs. Slicing one costs a life, and so does letting fruit fall
+- **Pause:** take your hand out of view and the game waits for you
+
+You get 3 lives. No camera? The mouse works too (move to slice, click to pinch).
+
+## Good to know
+
+- Your camera video never leaves your device. The hand tracking runs in your browser.
+- It needs an internet connection to load the hand tracking model.
+- Bright light on your hands makes tracking a lot better.
+
+## Run it locally
+
+Open `index.html` in Chrome or Edge. If the camera is blocked, run this in the folder and open http://localhost:8000:
+
+python3 -m http.server 8000
+
+
+## Tuning
+
+The settings are in the `CFG` block at the top of `index.html` (slice speed, pinch sensitivity, how often bombs and stars show up).
+
+## Built with
+
+Plain HTML, canvas and JavaScript in one file, with [MediaPipe Hand Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker) for the hand tracking.
