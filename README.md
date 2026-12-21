@@ -8,10 +8,10 @@ A fruit slicing game you play with your hands through your webcam. No controller
 
 - **Start:** pinch your thumb and index finger and hold until the ring fills
 - **Slice:** swipe your index finger fast through fruit (+1 each)
-- **Combo:** slice several fruit in one swipe for a bonus
+- **Combo:** slice 3 or more fruit in one swipe for a bonus
 - **Grab:** pinch on a star to catch it (+5)
 - **Avoid:** bombs. Slicing one costs a life, and so does letting fruit fall
-- **Pause:** take your hand out of view and the game waits for you
+- **Pause:** when playing with the camera, take your hand out of view and the game waits for you
 
 You get 3 lives. No camera? The mouse works too (move to slice, click to pinch).
 
@@ -25,8 +25,9 @@ You get 3 lives. No camera? The mouse works too (move to slice, click to pinch).
 
 Open `index.html` in Chrome or Edge. If the camera is blocked, run this in the folder and open http://localhost:8000:
 
+```
 python3 -m http.server 8000
-
+```
 
 ## Tuning
 
