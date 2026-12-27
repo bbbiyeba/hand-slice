@@ -13,7 +13,7 @@ A fruit slicing game you play with your hands through your webcam. No controller
 - **Avoid:** bombs. Slicing one costs a life, and so does letting fruit fall
 - **Pause:** when playing with the camera, take your hand out of view and the game waits for you
 
-You get 3 lives. No camera? The mouse works too (move to slice, click to pinch).
+You get 3 lives. No camera? The mouse works too (move to slice, click to pinch), and so does a touchscreen (swipe to slice, tap stars, touch and hold to start). It fits phones, tablets and computers, upright or sideways.
 
 ## Good to know
 
