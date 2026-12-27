@@ -2,20 +2,45 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Hand Slice</title>
 <style>
   html, body { margin: 0; height: 100%; background: #0b0e14; overflow: hidden;
     font-family: system-ui, "Segoe UI", sans-serif; color: #fff; }
-  canvas { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+  body { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
   video { display: none; }
-  #status { position: fixed; left: 12px; bottom: 10px; font-size: 13px; opacity: .7;
-    background: rgba(0,0,0,.45); padding: 4px 10px; border-radius: 999px; }
+  /* Text sits above the canvas as normal page text, so it wraps and scales on any screen.
+     env(safe-area-inset-*) keeps it clear of phone notches and rounded corners. */
+  :root {
+    --l: max(20px, env(safe-area-inset-left)); --r: max(20px, env(safe-area-inset-right));
+    --t: max(14px, env(safe-area-inset-top)); --b: max(10px, env(safe-area-inset-bottom));
+  }
+  #hud, #panel, #status { position: fixed; pointer-events: none; }
+  #hud { top: var(--t); left: var(--l); right: var(--r); display: flex; justify-content: space-between;
+    align-items: flex-start; line-height: 1.15; text-shadow: 0 0 8px rgba(0,0,0,.6); }
+  #hud.dim { opacity: .4; }
+  #score { font-size: clamp(28px, 8vmin, 40px); font-weight: bold; }
+  #best { font-size: 15px; opacity: .75; }
+  #lives { font-size: clamp(22px, 6.5vmin, 30px); display: flex; gap: .25em; }
+  #lives .lost { opacity: .25; }
+  #panel { inset: 0; box-sizing: border-box; padding: var(--t) var(--r) calc(var(--b) + 36px) var(--l);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center;
+    font-size: clamp(13px, min(4.4vw, 4.8vh), 22px); line-height: 1.4; text-shadow: 0 0 8px rgba(0,0,0,.6); }
+  #panel[hidden] { display: none; }
+  #panel h1 { font-size: 2.8em; line-height: 1.1; margin: 0 0 .4em; }
+  #panel ul { list-style: none; margin: 0 0 1em; padding: 0; text-align: left; }
+  #panel li { display: flex; gap: .6em; margin: .3em 0; }
+  #panel p { margin: 0 0 .8em; }
+  #status { left: var(--l); bottom: var(--b); max-width: calc(100% - var(--l) - var(--r)); box-sizing: border-box;
+    font-size: 13px; opacity: .7; background: rgba(0,0,0,.45); padding: 4px 10px; border-radius: 14px; }
 </style>
 </head>
 <body>
 <video id="cam" playsinline muted></video>
 <canvas id="game"></canvas>
+<div id="hud"><div><div id="score">0</div><div id="best"></div></div><div id="lives"></div></div>
+<div id="panel"></div>
 <div id="status">Loading hand tracking…</div>
 
 <script type="module">
@@ -48,13 +73,25 @@ const ctx = canvas.getContext("2d");
 const video = document.getElementById("cam");
 const statusEl = document.getElementById("status");
 let W = 0, H = 0;
+const touchScreen = window.matchMedia("(pointer: coarse)").matches;
 function resize() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;   // the size actually shown, so nothing gets stretched
+  if (!w || !h) return;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  W = window.innerWidth; H = window.innerHeight;
-  canvas.width = W * dpr; canvas.height = H * dpr;
+  canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (W && (w !== W || h !== H)) rescale(w / W, h / H, h);
+  W = w; H = h;
 }
-window.addEventListener("resize", resize); resize();
+// Turning the phone mid-game: keep everything in the same relative place.
+function rescale(sx, sy, h) {
+  for (const o of [...objects, ...halves]) {
+    o.x *= sx; o.vx *= sx; o.y *= sy; o.vy *= sy; o.g *= sy; o.r = fruitRadius(h);
+  }
+  for (const p of [...particles, ...popups]) { p.x *= sx; p.y *= sy; }
+  for (const hand of hands.values()) { hand.fresh = true; hand.trail = []; }
+}
+const fruitRadius = h => Math.max(34, h * 0.06);
 
 const FRUITS = [
   { e: "🍉", c: "#ff4d6d" }, { e: "🍊", c: "#ff9f1c" }, { e: "🍎", c: "#e63946" },
@@ -68,7 +105,12 @@ let objects = [], particles = [], halves = [], popups = [];
 let spawnTimer = 0, stateTime = 0, flash = 0;
 let trackerReady = false, cameraOk = false;
 let startHold = 0, paused = false, resumeT = 0, nextHandId = 0;
-const hands = new Map();        // key -> hand state
+const hands = new Map();        // key -> hand state ("cam…" = camera, "mouse", "touch…" = finger on the screen)
+const isCam = key => key.startsWith("cam");
+let lastInput = "";             // "cam" or "pointer", whichever moved last
+
+new ResizeObserver(resize).observe(canvas);
+window.addEventListener("resize", resize); resize();
 
 try { best = Number(localStorage.getItem("handslice-best")) || 0; } catch {}
 
@@ -86,13 +128,14 @@ function getHand(key) {
 // Feed one new position sample for a hand. pinchRatio = thumb/index gap relative to hand size.
 function updateHand(key, x, y, pinchRatio, now, pts) {
   const h = getHand(key);
-  const jump = key !== "mouse" && !h.fresh && Math.hypot(x - h.x, y - h.y) > CFG.maxJump * Math.max(W, H);
+  lastInput = isCam(key) ? "cam" : "pointer";
+  const jump = isCam(key) && !h.fresh && Math.hypot(x - h.x, y - h.y) > CFG.maxJump * Math.max(W, H);
   if (h.fresh || jump || now - h.seen > 300) { // first sample, tracking glitch or hand reappeared: no smoothing/slice
     settleCombo(h);
     h.x = x; h.y = y; h.speed = 0; h.trail = []; h.fresh = false; h.lastT = now;
   }
   const px = h.x, py = h.y;
-  const a = key === "mouse" ? 0 : CFG.smoothing;
+  const a = isCam(key) ? CFG.smoothing : 0;
   h.x = px * a + x * (1 - a);
   h.y = py * a + y * (1 - a);
   const dt = Math.max((now - h.lastT) / 1000, 1 / 120);
@@ -111,11 +154,37 @@ function updateHand(key, x, y, pinchRatio, now, pts) {
   if (h.pinch && !was) onPinch(h.x, h.y);
 }
 
-// Mouse fallback: move = fingertip, click = pinch. Handy for testing without a camera.
+// Mouse: move = fingertip, click = pinch. Touch: swipe = slice, tap = grab a star, hold = start.
 let mouseDown = false;
-canvas.addEventListener("pointermove", e => updateHand("mouse", e.clientX, e.clientY, mouseDown ? 0 : 1, performance.now()));
-canvas.addEventListener("pointerdown", e => { mouseDown = true; updateHand("mouse", e.clientX, e.clientY, 0, performance.now()); });
-window.addEventListener("pointerup", e => { mouseDown = false; updateHand("mouse", e.clientX, e.clientY, 1, performance.now()); });
+const touchHolds = new Set();   // fingers that went down on a menu, which count as a pinch until the game starts
+const isTouch = e => e.pointerType !== "mouse";
+function touchMove(e) {
+  const key = "touch" + e.pointerId;
+  if (!hands.has(key)) return;
+  updateHand(key, e.clientX, e.clientY, touchHolds.has(key) && state !== "playing" ? 0 : 1, performance.now());
+}
+function touchEnd(e) {
+  const key = "touch" + e.pointerId, h = hands.get(key);
+  if (h) settleCombo(h);
+  hands.delete(key); touchHolds.delete(key);
+}
+canvas.addEventListener("pointermove", e => {
+  if (isTouch(e)) touchMove(e);
+  else updateHand("mouse", e.clientX, e.clientY, mouseDown ? 0 : 1, performance.now());
+});
+canvas.addEventListener("pointerdown", e => {
+  if (!isTouch(e)) { mouseDown = true; updateHand("mouse", e.clientX, e.clientY, 0, performance.now()); return; }
+  const key = "touch" + e.pointerId, onMenu = state !== "playing";
+  if (onMenu) touchHolds.add(key);
+  updateHand(key, e.clientX, e.clientY, onMenu ? 0 : 1, performance.now());
+  if (!onMenu) onPinch(e.clientX, e.clientY);
+});
+window.addEventListener("pointerup", e => {
+  if (isTouch(e)) return touchEnd(e);
+  mouseDown = false; updateHand("mouse", e.clientX, e.clientY, 1, performance.now());
+});
+window.addEventListener("pointercancel", e => { if (isTouch(e)) touchEnd(e); });
+canvas.addEventListener("contextmenu", e => e.preventDefault());
 
 // Map a camera landmark (0..1, unmirrored) onto the screen, matching the mirrored "cover" video.
 function camToScreen(lm) {
@@ -128,7 +197,7 @@ function camToScreen(lm) {
 function matchHand(tip, used, now) {
   let best = null, bestD = CFG.maxJump * Math.max(W, H);
   for (const [k, h] of hands) {
-    if (k === "mouse" || used.has(k) || now - h.seen > 300) continue;
+    if (!isCam(k) || used.has(k) || now - h.seen > 300) continue;
     const d = Math.hypot(h.x - tip.x, h.y - tip.y);
     if (d < bestD) { bestD = d; best = k; }
   }
@@ -144,7 +213,9 @@ async function initTracking() {
     await video.play();
     cameraOk = true;
   } catch (err) {
-    statusEl.textContent = "No camera access (" + err.name + "). Mouse works: move to slice, click to pinch.";
+    console.warn(err);
+    statusEl.textContent = touchScreen ? "No camera. Swipe to slice, tap stars to grab."
+      : "No camera access (" + err.name + "). Mouse works: move to slice, click to pinch.";
     return;
   }
   try {
@@ -158,7 +229,7 @@ async function initTracking() {
     statusEl.textContent = "Hand tracking on — show your hand to the camera";
   } catch (err) {
     console.error(err);
-    statusEl.textContent = "Hand tracking failed to load (" + err.message + "). Mouse still works.";
+    statusEl.textContent = "Hand tracking failed to load (" + err.message + "). " + (touchScreen ? "Touch" : "Mouse") + " still works.";
   }
 }
 
@@ -200,7 +271,7 @@ function spawn() {
   const roll = Math.random();
   const type = roll < CFG.bombChance ? "bomb" : roll < CFG.bombChance + CFG.starChance ? "star" : "fruit";
   const f = FRUITS[Math.floor(Math.random() * FRUITS.length)];
-  const r = Math.max(34, H * 0.06);
+  const r = fruitRadius(H);
   const g = H * 1.0;
   const peak = H * (0.55 + Math.random() * 0.3);
   const x = W * (0.15 + Math.random() * 0.7);
@@ -280,7 +351,7 @@ function update(dt, now) {
     if ((h.combo || h.bombed) && (h.speed < CFG.sliceSpeed * H || h.aiming || now - h.seen > CFG.comboGap)) settleCombo(h);
     if (now - h.seen > 400) {
       h.speed = 0; h.pts = null;
-      if (k !== "mouse" && now - h.seen > 2000) { settleCombo(h); hands.delete(k); }
+      if (isCam(k) && now - h.seen > 2000) { settleCombo(h); hands.delete(k); }
     }
   }
 
@@ -288,14 +359,14 @@ function update(dt, now) {
   if (state !== "playing") {
     const ready = state === "menu" || stateTime > 1;
     let holding = false;
-    for (const [k, h] of hands) if (h.pinch && (k === "mouse" || now - h.seen < 400)) holding = true;
+    for (const [k, h] of hands) if (h.pinch && (!isCam(k) || now - h.seen < 400)) holding = true;
     startHold = ready && holding ? startHold + dt : 0;
     if (startHold >= CFG.startHold) { startHold = 0; startGame(); }
   }
 
   // Camera play: pause when no hand is visible, then give a moment to get ready.
   if (state === "playing" && trackerReady) {
-    let seen = false;
+    let seen = lastInput !== "cam";                // playing by mouse or touch never needs a hand in view
     for (const h of hands.values()) if (now - h.seen < CFG.handLostPause) seen = true;
     if (!seen) paused = true;
     else if (paused) { paused = false; resumeT = CFG.resumeDelay; }
@@ -369,7 +440,7 @@ function draw(now) {
 
   // Hands
   for (const [k, h] of hands) {
-    if (k !== "mouse" && now - h.seen > 400) continue;
+    if (isCam(k) && now - h.seen > 400) continue;
     if (h.pts) {
       ctx.fillStyle = "rgba(255,255,255,.35)";
       for (const p of h.pts) { ctx.beginPath(); ctx.arc(p.x, p.y, 3, 0, 6.28); ctx.fill(); }
@@ -393,52 +464,46 @@ function draw(now) {
   for (const p of popups) {
     ctx.globalAlpha = Math.min(1, p.life * 2); ctx.fillStyle = p.color;
     ctx.font = `bold ${p.big ? 40 : 30}px system-ui,sans-serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    ctx.fillText(p.text, p.x, p.y);
+    const half = ctx.measureText(p.text).width / 2 + 8;   // keep it on screen near the edges
+    ctx.fillText(p.text, Math.max(half, Math.min(W - half, p.x)), Math.max(24, p.y));
   }
   ctx.globalAlpha = 1;
 
   if (flash > 0) { ctx.fillStyle = `rgba(255,40,40,${flash * 0.35})`; ctx.fillRect(0, 0, W, H); }
 
-  // HUD
-  ctx.textBaseline = "top"; ctx.shadowColor = "rgba(0,0,0,.6)"; ctx.shadowBlur = 8;
-  ctx.fillStyle = "#fff"; ctx.textAlign = "left"; ctx.font = "bold 40px system-ui,sans-serif";
-  ctx.fillText(String(score), 24, 18);
-  ctx.font = "15px system-ui,sans-serif"; ctx.globalAlpha = 0.75;
-  ctx.fillText("best " + best, 26, 64); ctx.globalAlpha = 1;
-  ctx.textAlign = "right"; ctx.font = "30px system-ui,sans-serif";
-  for (let i = 0; i < CFG.startLives; i++) {       // lost lives stay visible, just dimmed
-    ctx.globalAlpha = i < CFG.startLives - lives ? 0.25 : 1;
-    ctx.fillText("❤️", W - 24 - (CFG.startLives - 1 - i) * 40, 20);
+  if (state !== "playing" || paused || resumeT > 0) { ctx.fillStyle = "rgba(5,8,14,.6)"; ctx.fillRect(0, 0, W, H); }
+  if (startHold > 0) for (const h of hands.values()) if (h.pinch) {   // start-hold progress ring, above the overlay
+    ctx.strokeStyle = "#ffd60a"; ctx.lineWidth = 5; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.arc(h.x, h.y, 30, -Math.PI / 2, -Math.PI / 2 + 6.28 * Math.min(1, startHold / CFG.startHold)); ctx.stroke();
   }
-  ctx.globalAlpha = 1;
+  drawText();
+}
 
-  if (state !== "playing") {
-    ctx.fillStyle = "rgba(5,8,14,.6)"; ctx.fillRect(0, 0, W, H);
-    ctx.fillStyle = "#fff"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    ctx.font = "bold 64px system-ui,sans-serif";
-    ctx.fillText(state === "menu" ? "Hand Slice" : "Game over", W / 2, H * 0.3);
-    ctx.font = "22px system-ui,sans-serif";
-    const lines = state === "menu"
-      ? ["☝️  Swipe your index finger fast to slice fruit",
-         "🤏  Pinch on a ⭐ to grab it (+5)",
-         "💣  Don't slice bombs — and don't let fruit fall",
-         "✨  Slice 3+ fruit in one swipe for a combo bonus",
-         "", "Pinch and hold (or click and hold) to start"]
-      : ["Score " + score + "   ·   Best " + best, "",
-         stateTime > 1 ? "Pinch and hold (or click and hold) to play again" : ""];
-    lines.forEach((l, i) => ctx.fillText(l, W / 2, H * 0.44 + i * 38));
-    if (startHold > 0) for (const h of hands.values()) if (h.pinch) {   // start-hold progress ring, above the overlay
-      ctx.strokeStyle = "#ffd60a"; ctx.lineWidth = 5; ctx.lineCap = "round";
-      ctx.beginPath(); ctx.arc(h.x, h.y, 30, -Math.PI / 2, -Math.PI / 2 + 6.28 * Math.min(1, startHold / CFG.startHold)); ctx.stroke();
-    }
-  } else if (paused || resumeT > 0) {
-    ctx.fillStyle = "rgba(5,8,14,.55)"; ctx.fillRect(0, 0, W, H);
-    ctx.fillStyle = "#fff"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    ctx.font = "bold 56px system-ui,sans-serif";
-    ctx.fillText(paused ? "Paused" : "Ready…", W / 2, H * 0.4);
-    if (paused) { ctx.font = "22px system-ui,sans-serif"; ctx.fillText("Show your hand to the camera", W / 2, H * 0.4 + 56); }
-  }
-  ctx.shadowBlur = 0;
+// Score, lives and menus are page elements. Only touch them when something changed.
+const hudEl = document.getElementById("hud"), panelEl = document.getElementById("panel");
+const scoreEl = document.getElementById("score"), bestEl = document.getElementById("best"), livesEl = document.getElementById("lives");
+const HOLD = touchScreen ? "touch and hold" : "click and hold";
+const MENU = `<h1>Hand Slice</h1><ul>
+  <li><span>☝️</span><span>Swipe your index finger fast to slice fruit</span></li>
+  <li><span>🤏</span><span>${touchScreen ? "Pinch (or tap)" : "Pinch on"} a ⭐ to grab it (+5)</span></li>
+  <li><span>💣</span><span>Don't slice bombs, and don't let fruit fall</span></li>
+  <li><span>✨</span><span>Slice 3+ fruit in one swipe for a combo bonus</span></li></ul>
+  <p>Pinch and hold (or ${HOLD}) to start</p>`;
+let shown = "";
+function drawText() {
+  const panel = state === "menu" ? MENU
+    : state === "over" ? `<h1>Game over</h1><p>Score ${score} · Best ${best}</p>
+      <p style="visibility:${stateTime > 1 ? "visible" : "hidden"}">Pinch and hold (or ${HOLD}) to play again</p>`
+    : paused ? "<h1>Paused</h1><p>Show your hand to the camera</p>"
+    : resumeT > 0 ? "<h1>Ready…</h1>" : "";
+  const key = [score, best, lives, panel].join("|");
+  if (key === shown) return;
+  shown = key;
+  scoreEl.textContent = score; bestEl.textContent = "best " + best;
+  livesEl.innerHTML = Array.from({ length: CFG.startLives }, (_, i) =>   // lost lives stay visible, just dimmed
+    `<span${i < CFG.startLives - lives ? ' class="lost"' : ""}>❤️</span>`).join("");
+  hudEl.classList.toggle("dim", state !== "playing");
+  panelEl.hidden = !panel; panelEl.innerHTML = panel;
 }
 
 // ---------- Main loop ----------
