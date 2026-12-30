@@ -4,9 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Hand Slice</title>
+<meta name="description" content="A fruit slicing game you play with your hands through your webcam.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M1 9a15 15 0 0 0 30 0z' fill='%232f7239'/%3E%3Cpath d='M4 9a12 12 0 0 0 24 0z' fill='%23e4483c'/%3E%3C/svg%3E">
+<link rel="preload" href="fonts/bowlby-one.woff2" as="font" type="font/woff2" crossorigin>
 <style>
-  html, body { margin: 0; height: 100%; background: #0b0e14; overflow: hidden;
-    font-family: system-ui, "Segoe UI", sans-serif; color: #fff; }
+  @font-face { font-family: "Bowlby One"; src: url(fonts/bowlby-one.woff2) format("woff2"); font-display: swap; }
+  html, body { margin: 0; height: 100%; background: #1d2a1c; overflow: hidden;
+    font-family: system-ui, "Segoe UI", sans-serif; color: #fbf1d9; }
   body { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   canvas { position: fixed; inset: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
   video { display: none; }
@@ -18,22 +22,40 @@
   }
   #hud, #panel, #status { position: fixed; pointer-events: none; }
   #hud { top: var(--t); left: var(--l); right: var(--r); display: flex; justify-content: space-between;
-    align-items: flex-start; line-height: 1.15; text-shadow: 0 0 8px rgba(0,0,0,.6); }
+    align-items: flex-start; line-height: 1.15; }
   #hud.dim { opacity: .4; }
-  #score { font-size: clamp(28px, 8vmin, 40px); font-weight: bold; }
+  #score { font: clamp(28px, 8vmin, 42px)/1.1 "Bowlby One", Impact, sans-serif; }
   #best { font-size: 15px; opacity: .75; }
   #lives { font-size: clamp(22px, 6.5vmin, 30px); display: flex; gap: .25em; }
-  #lives .lost { opacity: .25; }
+  #lives svg { width: 1em; height: 1em; fill: #d8412f; }
+  #lives .lost { opacity: .3; }
   #panel { inset: 0; box-sizing: border-box; padding: var(--t) var(--r) calc(var(--b) + 36px) var(--l);
     display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center;
-    font-size: clamp(13px, min(4.4vw, 4.8vh), 22px); line-height: 1.4; text-shadow: 0 0 8px rgba(0,0,0,.6); }
+    font-size: clamp(13px, min(4.4vw, 4.8vh), 22px); line-height: 1.4; }
   #panel[hidden] { display: none; }
-  #panel h1 { font-size: 2.8em; line-height: 1.1; margin: 0 0 .4em; }
-  #panel ul { list-style: none; margin: 0 0 1em; padding: 0; text-align: left; }
-  #panel li { display: flex; gap: .6em; margin: .3em 0; }
-  #panel p { margin: 0 0 .8em; }
+  #panel h1 { font: 2.8em/1.1 "Bowlby One", Impact, sans-serif; margin: 0 0 .4em; }
+  /* The title is cut in two along a diagonal, like the fruit: two copies, each showing one side of the cut. */
+  #panel h1.cut { position: relative; font-size: min(3.3em, 12.5vw); color: #d8412f; text-transform: uppercase; white-space: nowrap; }
+  #panel h1.cut span { display: block; }
+  #panel h1.cut span:first-child { clip-path: polygon(-5% -10%, 105% -10%, 105% 36%, -5% 64%); transform: translate(-.05em, -.03em); }
+  #panel h1.cut span:last-child { position: absolute; inset: 0; color: #fbf1d9;
+    clip-path: polygon(-5% 64%, 105% 36%, 105% 110%, -5% 110%); transform: translate(.05em, .05em); }
+  #panel ul { list-style: none; margin: 0 0 .9em; padding: 0; text-align: left; }
+  #panel li { display: flex; align-items: center; gap: .6em; margin: .2em 0; }
+  #panel li img { width: 1.7em; height: 1.7em; flex: none; }
+  #panel p { margin: 0 0 .6em; }
+  #panel .go { color: #f2c51f; font-weight: 600; }
+  #panel .small { font-size: max(12px, .72em); margin: 0; }
+  #panel a { color: inherit; pointer-events: auto; }
+  @media (max-height: 300px) {            /* small phones held sideways */
+    #panel { line-height: 1.25; }
+    #panel h1.cut { font-size: 2.2em; margin-bottom: .25em; }
+    #panel ul { margin-bottom: .4em; }
+    #panel li { margin: 0; }
+    #panel p { margin-bottom: .2em; }
+  }
   #status { left: var(--l); bottom: var(--b); max-width: calc(100% - var(--l) - var(--r)); box-sizing: border-box;
-    font-size: 13px; opacity: .7; background: rgba(0,0,0,.45); padding: 4px 10px; border-radius: 14px; }
+    font-size: 13px; opacity: .8; }
 </style>
 </head>
 <body>
@@ -93,10 +115,9 @@ function rescale(sx, sy, h) {
 }
 const fruitRadius = h => Math.max(34, h * 0.06);
 
-const FRUITS = [
-  { e: "🍉", c: "#ff4d6d" }, { e: "🍊", c: "#ff9f1c" }, { e: "🍎", c: "#e63946" },
-  { e: "🍋", c: "#ffe45e" }, { e: "🥝", c: "#8ac926" }, { e: "🍑", c: "#ffb4a2" },
-  { e: "🍇", c: "#9d4edd" },
+const FRUITS = [                // name in ART, juice color
+  ["watermelon", "#e4483c"], ["orange", "#f6a13a"], ["apple", "#f7ecc9"], ["lemon", "#f7da5c"],
+  ["kiwi", "#8db83c"], ["peach", "#fbc670"], ["strawberry", "#d62f3f"],
 ];
 
 let state = "menu";            // menu | playing | over
@@ -113,6 +134,127 @@ new ResizeObserver(resize).observe(canvas);
 window.addEventListener("resize", resize); resize();
 
 try { best = Number(localStorage.getItem("handslice-best")) || 0; } catch {}
+
+// ---------- Artwork ----------
+// Everything is drawn in code at radius 1, so it looks the same on every device.
+const TAU = Math.PI * 2, CREAM = "#fbf1d9";
+function disc(g, x, y, r, fill) { g.fillStyle = fill; g.beginPath(); g.arc(x, y, r, 0, TAU); g.fill(); }
+function oval(g, x, y, rx, ry, rot, fill) { g.fillStyle = fill; g.beginPath(); g.ellipse(x, y, rx, ry, rot, 0, TAU); g.fill(); }
+function line(g, color, width, pts) {        // pts: start point, then quadratic control/end pairs
+  g.strokeStyle = color; g.lineWidth = width; g.lineCap = "round"; g.lineJoin = "round";
+  g.beginPath(); g.moveTo(...pts[0]);
+  for (let i = 1; i < pts.length; i += 2) g.quadraticCurveTo(...pts[i], ...pts[i + 1]);
+  g.stroke();
+}
+function ring(n, fn) { for (let i = 0; i < n; i++) fn(i / n * TAU); }
+function segments(g, r, n, color) {          // citrus wedges
+  ring(n, a => {
+    g.fillStyle = color; g.beginPath(); g.moveTo(Math.cos(a) * r * .12, Math.sin(a) * r * .12);
+    g.arc(0, 0, r, a - Math.PI / n + .09, a + Math.PI / n - .09); g.closePath(); g.fill();
+  });
+}
+function stem(g, y) {
+  line(g, "#6b4423", .1, [[0, y], [.02, y - .2], [.12, y - .32]]);
+  oval(g, .34, y - .2, .25, .11, -.45, "#5b8c3a");
+}
+function applePath(g, s) {
+  g.beginPath(); g.moveTo(0, -.6 * s);
+  g.bezierCurveTo(.45 * s, -1.02 * s, 1.08 * s, -.7 * s, .95 * s, .05 * s);
+  g.bezierCurveTo(.85 * s, .72 * s, .4 * s, 1.08 * s, 0, .88 * s);
+  g.bezierCurveTo(-.4 * s, 1.08 * s, -.85 * s, .72 * s, -.95 * s, .05 * s);
+  g.bezierCurveTo(-1.08 * s, -.7 * s, -.45 * s, -1.02 * s, 0, -.6 * s); g.closePath();
+}
+function berryPath(g, s) {
+  g.beginPath(); g.moveTo(0, 1 * s);
+  g.bezierCurveTo(-.55 * s, .75 * s, -1.05 * s, .05 * s, -.85 * s, -.4 * s);
+  g.bezierCurveTo(-.65 * s, -.82 * s, -.25 * s, -.72 * s, 0, -.62 * s);
+  g.bezierCurveTo(.25 * s, -.72 * s, .65 * s, -.82 * s, .85 * s, -.4 * s);
+  g.bezierCurveTo(1.05 * s, .05 * s, .55 * s, .75 * s, 0, 1 * s); g.closePath();
+}
+function berryCap(g) { for (const a of [-1.15, -.6, 0, .6, 1.15]) oval(g, Math.sin(a) * .3, -.7 + (1 - Math.cos(a)) * .1, .12, .32, a + Math.PI, "#4d8038"); }
+function lemonBody(g, s, c) { oval(g, 0, 0, .9 * s, .7 * s, 0, c); oval(g, .86 * s, 0, .17 * s, .15 * s, 0, c); oval(g, -.86 * s, 0, .17 * s, .15 * s, 0, c); }
+
+const ART = {
+  watermelon(g) {
+    disc(g, 0, 0, 1, "#4f9a45");
+    g.save(); g.beginPath(); g.arc(0, 0, 1, 0, TAU); g.clip();
+    for (const x of [-.78, -.38, 0, .38, .78]) line(g, "#235c30", .15, [[x * .45, -1], [x * 1.5 - .1, -.5], [x * 1.12, 0], [x * 1.5 + .1, .5], [x * .45, 1]]);
+    g.restore();
+  },
+  "watermelon-cut"(g) {
+    disc(g, 0, 0, 1, "#2f7239"); disc(g, 0, 0, .89, "#dcebb0"); disc(g, 0, 0, .8, "#e4483c");
+    ring(9, a => oval(g, Math.cos(a) * .52, Math.sin(a) * .52, .09, .05, a, "#2b1712"));
+  },
+  orange(g) {
+    disc(g, 0, 0, .95, "#ee8420");
+    for (const [x, y] of [[-.45, .1], [-.2, .5], [.3, .35], [.55, -.05], [-.5, -.35], [.05, .05], [.2, .7]]) disc(g, x, y, .045, "#cc6a10");
+    stem(g, -.82);
+  },
+  "orange-cut"(g) { disc(g, 0, 0, .95, "#ee8420"); disc(g, 0, 0, .84, CREAM); segments(g, .77, 9, "#f6a13a"); },
+  apple(g) {
+    applePath(g, 1); g.fillStyle = "#c9302c"; g.fill();
+    line(g, "#e8776a", .11, [[-.66, -.3], [-.78, .02], [-.62, .35]]); stem(g, -.55);
+  },
+  "apple-cut"(g) {
+    applePath(g, 1); g.fillStyle = "#c9302c"; g.fill(); applePath(g, .87); g.fillStyle = "#f7ecc9"; g.fill();
+    oval(g, 0, .08, .24, .34, 0, "#e6d39b");
+    oval(g, -.1, .08, .06, .13, .15, "#5a3018"); oval(g, .1, .08, .06, .13, -.15, "#5a3018");
+  },
+  lemon(g) { lemonBody(g, 1, "#f2c51f"); line(g, "#fae48a", .1, [[-.55, -.25], [-.3, -.48], [.05, -.5]]); },
+  "lemon-cut"(g) { lemonBody(g, 1, "#f2c51f"); oval(g, 0, 0, .8, .6, 0, CREAM); g.save(); g.scale(1, .75); segments(g, .73, 8, "#f7da5c"); g.restore(); },
+  kiwi(g) {
+    oval(g, 0, 0, .95, .8, 0, "#80592f");
+    for (const [x, y] of [[-.5, -.2], [-.2, .3], [.2, -.35], [.5, .1], [.05, 0], [-.45, .25], [.35, .45]]) line(g, "#a57b48", .05, [[x, y], [x + .05, y - .04], [x + .12, y - .04]]);
+    oval(g, .88, 0, .09, .13, 0, "#54371a");
+  },
+  "kiwi-cut"(g) {
+    oval(g, 0, 0, .95, .8, 0, "#80592f"); oval(g, 0, 0, .87, .72, 0, "#8db83c"); oval(g, 0, 0, .3, .22, 0, "#edf0c4");
+    ring(14, a => oval(g, Math.cos(a) * .47, Math.sin(a) * .38, .075, .035, a, "#22240f"));
+  },
+  peach(g) {
+    disc(g, 0, .03, .93, "#f2a06a");
+    g.save(); g.beginPath(); g.arc(0, .03, .93, 0, TAU); g.clip(); disc(g, .62, .25, .8, "#e57a58"); g.restore();
+    line(g, "#b9503a", .07, [[.02, -.86], [-.3, -.2], [-.02, .45]]); stem(g, -.8);
+  },
+  "peach-cut"(g) { disc(g, 0, .03, .93, "#e57a58"); disc(g, 0, .03, .84, "#fbc670"); disc(g, 0, .03, .42, "#ef9a56"); oval(g, 0, .03, .24, .32, 0, "#7a3f22"); },
+  strawberry(g) {
+    berryPath(g, 1); g.fillStyle = "#d62f3f"; g.fill();
+    for (const [x, y] of [[-.5, -.2], [0, -.25], [.5, -.2], [-.28, .1], [.28, .1], [0, .4], [-.3, .5], [.3, .5]]) oval(g, x, y, .04, .075, 0, "#f7d58a");
+    berryCap(g);
+  },
+  "strawberry-cut"(g) {
+    berryPath(g, 1); g.fillStyle = "#d62f3f"; g.fill(); berryPath(g, .82); g.fillStyle = "#f08a86"; g.fill();
+    berryPath(g, .45); g.fillStyle = "#fbe3d3"; g.fill(); berryCap(g);
+  },
+  bomb(g) {
+    disc(g, 0, .12, .86, CREAM); disc(g, 0, .12, .78, "#26231f");
+    g.fillStyle = CREAM; g.fillRect(-.27, -.88, .54, .26); g.fillStyle = "#26231f"; g.fillRect(-.2, -.82, .4, .28);
+    line(g, "#c9a66b", .1, [[0, -.85], [.05, -1.15], [.42, -1.05]]);
+    ring(7, a => line(g, "#ef5b2a", .08, [[.5 + Math.cos(a) * .1, -1.04 + Math.sin(a) * .1], [.5, -1.04], [.5 + Math.cos(a) * .24, -1.04 + Math.sin(a) * .24]]));
+    line(g, "#d8412f", .17, [[-.3, -.18], [0, .12], [.3, .42]]); line(g, "#d8412f", .17, [[.3, -.18], [0, .12], [-.3, .42]]);
+  },
+  star(g) {
+    g.beginPath();
+    for (let i = 0; i < 10; i++) { const a = i * Math.PI / 5 - Math.PI / 2, r = i % 2 ? .45 : .95; g.lineTo(Math.cos(a) * r, Math.sin(a) * r); }
+    g.closePath(); g.lineJoin = "round"; g.lineWidth = .16; g.strokeStyle = g.fillStyle = "#f2c51f"; g.fill(); g.stroke();
+  },
+};
+
+// Each picture is drawn once per size and then reused, which is much cheaper than redrawing it every frame.
+const sprites = new Map(), PAD = 1.4;        // PAD leaves room for stems and the bomb's fuse
+function sprite(name, r) {
+  const px = Math.ceil(r * PAD * 2 * Math.min(window.devicePixelRatio || 1, 2)), key = name + px;
+  let c = sprites.get(key);
+  if (!c) {
+    if (sprites.size > 80) sprites.clear();
+    c = document.createElement("canvas"); c.width = c.height = px;
+    const g = c.getContext("2d");
+    g.translate(px / 2, px / 2); g.scale(px / 2 / PAD, px / 2 / PAD); ART[name](g);
+    sprites.set(key, c);
+  }
+  return c;
+}
+const icon = name => `<img src="${sprite(name, 32).toDataURL()}" alt="">`;
 
 // ---------- Hands (camera or mouse) ----------
 function getHand(key) {
@@ -226,7 +368,7 @@ async function initTracking() {
     try { landmarker = await HandLandmarker.createFromOptions(files, opts("GPU")); }
     catch { landmarker = await HandLandmarker.createFromOptions(files, opts("CPU")); }
     trackerReady = true;
-    statusEl.textContent = "Hand tracking on — show your hand to the camera";
+    statusEl.textContent = "Hand tracking is on. Show your hand to the camera.";
   } catch (err) {
     console.error(err);
     statusEl.textContent = "Hand tracking failed to load (" + err.message + "). " + (touchScreen ? "Touch" : "Mouse") + " still works.";
@@ -247,7 +389,7 @@ function track(now) {
     const ratio = Math.hypot(tip.x - thumb.x, tip.y - thumb.y) / size;
     updateHand(key, tip.x, tip.y, ratio, now, pts);
   });
-  statusEl.textContent = used.size ? "Tracking " + used.size + " hand" + (used.size > 1 ? "s" : "") : "Hand tracking on — show your hand to the camera";
+  statusEl.textContent = used.size ? "Tracking " + used.size + " hand" + (used.size > 1 ? "s" : "") : "Hand tracking is on. Show your hand to the camera.";
 }
 
 // ---------- Game logic ----------
@@ -270,7 +412,7 @@ function loseLife() {
 function spawn() {
   const roll = Math.random();
   const type = roll < CFG.bombChance ? "bomb" : roll < CFG.bombChance + CFG.starChance ? "star" : "fruit";
-  const f = FRUITS[Math.floor(Math.random() * FRUITS.length)];
+  const [fruit, juice] = FRUITS[Math.floor(Math.random() * FRUITS.length)];
   const r = fruitRadius(H);
   const g = H * 1.0;
   const peak = H * (0.55 + Math.random() * 0.3);
@@ -280,8 +422,8 @@ function spawn() {
     vx: (W / 2 - x) * (0.2 + Math.random() * 0.5) / 1.6 + (Math.random() - 0.5) * W * 0.08,
     vy: -Math.sqrt(2 * g * peak), g,
     rot: Math.random() * 6.28, vr: (Math.random() - 0.5) * 4,
-    e: type === "bomb" ? "💣" : type === "star" ? "⭐" : f.e,
-    c: type === "bomb" ? "#ff3b30" : type === "star" ? "#ffd60a" : f.c,
+    art: type === "fruit" ? fruit : type,
+    c: type === "bomb" ? "#ef5b2a" : type === "star" ? "#f2c51f" : juice,
   });
 }
 
@@ -302,7 +444,7 @@ function popup(x, y, text, color, big) { popups.push({ x, y, text, color, life: 
 function settleCombo(h) {
   if (h.combo >= CFG.comboMin && !h.bombed && state === "playing") {
     score += h.combo;
-    popup(h.comboX, h.comboY - 50, `Combo x${h.combo}  +${h.combo}`, "#78dcff", true);
+    popup(h.comboX, h.comboY - 50, `Combo x${h.combo}  +${h.combo}`, "#f2c51f", true);
   }
   h.combo = 0; h.bombed = false;
 }
@@ -313,8 +455,8 @@ function slice(h, ax, ay, bx, by) {
     if (segDist(o.x, o.y, ax, ay, bx, by) > o.r) continue;
     o.dead = true;
     if (o.type === "bomb") {
-      burst(o.x, o.y, "#ff3b30", 40); burst(o.x, o.y, "#ffffff", 15);
-      popup(o.x, o.y, "BOOM", "#ff3b30");
+      burst(o.x, o.y, "#ef5b2a", 40); burst(o.x, o.y, "#ffffff", 15);
+      popup(o.x, o.y, "BOOM", "#ef5b2a");
       h.bombed = true;                                   // a swipe that hits a bomb earns no combo
       loseLife();
     } else {
@@ -336,8 +478,8 @@ function onPinch(x, y) {
     if (o.dead || o.type !== "star") continue;
     if (Math.hypot(o.x - x, o.y - y) < o.r * 1.8) {
       o.dead = true; score += 5;
-      burst(o.x, o.y, "#ffd60a", 26);
-      popup(o.x, o.y, "+5", "#ffd60a");
+      burst(o.x, o.y, "#f2c51f", 26);
+      popup(o.x, o.y, "+5", "#f2c51f");
     }
   }
 }
@@ -386,7 +528,7 @@ function update(dt, now) {
     o.vy += o.g * dt; o.x += o.vx * dt; o.y += o.vy * dt; o.rot += o.vr * dt;
     if (!o.dead && o.vy > 0 && o.y > H + o.r * 1.5) {
       o.dead = true;
-      if (o.type === "fruit" && state === "playing") { popup(o.x, H - 40, "miss", "#ff6b6b"); loseLife(); }
+      if (o.type === "fruit" && state === "playing") { popup(o.x, H - 40, "miss", "#f08a6a"); loseLife(); }
     }
   }
   objects = objects.filter(o => !o.dead);
@@ -399,16 +541,14 @@ function update(dt, now) {
 }
 
 // ---------- Drawing ----------
-function drawEmoji(e, x, y, r, rot) {
+function drawArt(name, x, y, r, rot) {
   ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
-  ctx.font = `${r * 1.9}px "Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji",sans-serif`;
-  ctx.textAlign = "center"; ctx.textBaseline = "middle";
-  ctx.fillText(e, 0, r * 0.08);
+  ctx.drawImage(sprite(name, r), -r * PAD, -r * PAD, r * PAD * 2, r * PAD * 2);
   ctx.restore();
 }
 
 function draw(now) {
-  ctx.fillStyle = "#0b0e14"; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#1d2a1c"; ctx.fillRect(0, 0, W, H);
   if (CFG.showCamera && cameraOk && video.readyState >= 2) {
     const vw = video.videoWidth, vh = video.videoHeight, s = Math.max(W / vw, H / vh);
     ctx.save(); ctx.globalAlpha = 0.35;
@@ -419,17 +559,17 @@ function draw(now) {
 
   for (const o of objects) {
     if (o.type === "star") {                       // ring hints "pinch me"
-      ctx.strokeStyle = "rgba(255,214,10,.7)"; ctx.lineWidth = 3; ctx.setLineDash([8, 8]);
+      ctx.strokeStyle = "rgba(242,197,31,.8)"; ctx.lineWidth = 3; ctx.setLineDash([8, 8]);
       ctx.beginPath(); ctx.arc(o.x, o.y, o.r * 1.25, 0, 6.28); ctx.stroke(); ctx.setLineDash([]);
     }
-    drawEmoji(o.e, o.x, o.y, o.r, o.rot);
+    drawArt(o.art, o.x, o.y, o.r, o.rot);
   }
-  for (const h of halves) {                        // each half = the emoji clipped along the cut line
+  for (const h of halves) {                        // each half = the cut fruit clipped along the cut line
     ctx.save(); ctx.globalAlpha = Math.min(1, h.life * 2);
     ctx.translate(h.x, h.y); ctx.rotate(h.ang);
     ctx.beginPath(); ctx.rect(-h.r * 1.5, h.side > 0 ? 0 : -h.r * 1.5, h.r * 3, h.r * 1.5); ctx.clip();
     ctx.rotate(-h.ang);
-    drawEmoji(h.e, 0, 0, h.r, h.rot);
+    drawArt(h.art + "-cut", 0, 0, h.r, h.rot);
     ctx.restore();
   }
   for (const p of particles) {
@@ -450,20 +590,20 @@ function draw(now) {
       ctx.lineCap = "round"; ctx.lineJoin = "round";
       for (let i = 1; i < h.trail.length; i++) {
         const k = i / h.trail.length;
-        ctx.strokeStyle = fast ? `rgba(120,220,255,${k})` : `rgba(255,255,255,${k * 0.35})`;
+        ctx.strokeStyle = fast ? `rgba(251,241,217,${k})` : `rgba(255,255,255,${k * 0.35})`;
         ctx.lineWidth = (fast ? 12 : 5) * k;
         ctx.beginPath(); ctx.moveTo(h.trail[i - 1].x, h.trail[i - 1].y); ctx.lineTo(h.trail[i].x, h.trail[i].y); ctx.stroke();
       }
     }
-    ctx.fillStyle = h.pinch ? "#ffd60a" : fast ? "#78dcff" : "#fff";
+    ctx.fillStyle = h.pinch ? "#f2c51f" : fast ? CREAM : "#fff";
     ctx.beginPath(); ctx.arc(h.x, h.y, h.pinch ? 9 : 12, 0, 6.28); ctx.fill();
-    ctx.strokeStyle = h.pinch ? "#ffd60a" : "rgba(255,255,255,.5)"; ctx.lineWidth = 2;
+    ctx.strokeStyle = h.pinch ? "#f2c51f" : "rgba(255,255,255,.5)"; ctx.lineWidth = 2;
     ctx.beginPath(); ctx.arc(h.x, h.y, h.pinch ? 16 : 24, 0, 6.28); ctx.stroke();
   }
 
   for (const p of popups) {
     ctx.globalAlpha = Math.min(1, p.life * 2); ctx.fillStyle = p.color;
-    ctx.font = `bold ${p.big ? 40 : 30}px system-ui,sans-serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.font = `${p.big ? 34 : 26}px "Bowlby One",Impact,sans-serif`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
     const half = ctx.measureText(p.text).width / 2 + 8;   // keep it on screen near the edges
     ctx.fillText(p.text, Math.max(half, Math.min(W - half, p.x)), Math.max(24, p.y));
   }
@@ -471,9 +611,9 @@ function draw(now) {
 
   if (flash > 0) { ctx.fillStyle = `rgba(255,40,40,${flash * 0.35})`; ctx.fillRect(0, 0, W, H); }
 
-  if (state !== "playing" || paused || resumeT > 0) { ctx.fillStyle = "rgba(5,8,14,.6)"; ctx.fillRect(0, 0, W, H); }
+  if (state !== "playing" || paused || resumeT > 0) { ctx.fillStyle = "rgba(20,30,20,.72)"; ctx.fillRect(0, 0, W, H); }
   if (startHold > 0) for (const h of hands.values()) if (h.pinch) {   // start-hold progress ring, above the overlay
-    ctx.strokeStyle = "#ffd60a"; ctx.lineWidth = 5; ctx.lineCap = "round";
+    ctx.strokeStyle = "#f2c51f"; ctx.lineWidth = 5; ctx.lineCap = "round";
     ctx.beginPath(); ctx.arc(h.x, h.y, 30, -Math.PI / 2, -Math.PI / 2 + 6.28 * Math.min(1, startHold / CFG.startHold)); ctx.stroke();
   }
   drawText();
@@ -483,17 +623,19 @@ function draw(now) {
 const hudEl = document.getElementById("hud"), panelEl = document.getElementById("panel");
 const scoreEl = document.getElementById("score"), bestEl = document.getElementById("best"), livesEl = document.getElementById("lives");
 const HOLD = touchScreen ? "touch and hold" : "click and hold";
-const MENU = `<h1>Hand Slice</h1><ul>
-  <li><span>☝️</span><span>Swipe your index finger fast to slice fruit</span></li>
-  <li><span>🤏</span><span>${touchScreen ? "Pinch (or tap)" : "Pinch on"} a ⭐ to grab it (+5)</span></li>
-  <li><span>💣</span><span>Don't slice bombs, and don't let fruit fall</span></li>
-  <li><span>✨</span><span>Slice 3+ fruit in one swipe for a combo bonus</span></li></ul>
-  <p>Pinch and hold (or ${HOLD}) to start</p>`;
+const MENU = `<h1 class="cut"><span>Hand Slice</span><span aria-hidden="true">Hand Slice</span></h1><ul>
+  <li>${icon("watermelon")}<span>Swipe your index finger fast to slice fruit</span></li>
+  <li>${icon("strawberry-cut")}<span>Slice 3 or more in one swipe for a combo</span></li>
+  <li>${icon("star")}<span>${touchScreen ? "Pinch or tap" : "Pinch"} a star to grab it for 5 points</span></li>
+  <li>${icon("bomb")}<span>Don't slice bombs, and don't let fruit fall</span></li></ul>
+  <p class="go">Pinch and hold (or ${HOLD}) to start</p>
+  <p class="small">Your camera video stays on your device. <a href="privacy.html">Privacy</a></p>`;
+const HEART = '<path d="M12 21C5 15.5 2 12 2 8a5.2 5.2 0 0 1 10-2 5.2 5.2 0 0 1 10 2c0 4-3 7.5-10 13z"/>';
 let shown = "";
 function drawText() {
   const panel = state === "menu" ? MENU
-    : state === "over" ? `<h1>Game over</h1><p>Score ${score} · Best ${best}</p>
-      <p style="visibility:${stateTime > 1 ? "visible" : "hidden"}">Pinch and hold (or ${HOLD}) to play again</p>`
+    : state === "over" ? `<h1>Game over</h1><p>Score ${score}, best ${best}</p>
+      <p class="go" style="visibility:${stateTime > 1 ? "visible" : "hidden"}">Pinch and hold (or ${HOLD}) to play again</p>`
     : paused ? "<h1>Paused</h1><p>Show your hand to the camera</p>"
     : resumeT > 0 ? "<h1>Ready…</h1>" : "";
   const key = [score, best, lives, panel].join("|");
@@ -501,7 +643,7 @@ function drawText() {
   shown = key;
   scoreEl.textContent = score; bestEl.textContent = "best " + best;
   livesEl.innerHTML = Array.from({ length: CFG.startLives }, (_, i) =>   // lost lives stay visible, just dimmed
-    `<span${i < CFG.startLives - lives ? ' class="lost"' : ""}>❤️</span>`).join("");
+    `<svg viewBox="0 0 24 24"${i < CFG.startLives - lives ? ' class="lost"' : ""}>${HEART}</svg>`).join("");
   hudEl.classList.toggle("dim", state !== "playing");
   panelEl.hidden = !panel; panelEl.innerHTML = panel;
 }
