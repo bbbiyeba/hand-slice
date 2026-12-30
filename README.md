@@ -17,7 +17,7 @@ You get 3 lives. No camera? The mouse works too (move to slice, click to pinch),
 
 ## Good to know
 
-- Your camera video never leaves your device. The hand tracking runs in your browser.
+- Your camera video never leaves your device. The hand tracking runs in your browser. See the [privacy page](https://bbbiyeba.github.io/hand-slice/privacy.html).
 - It needs an internet connection to load the hand tracking model.
 - Bright light on your hands makes tracking a lot better.
 
@@ -35,4 +35,4 @@ The settings are in the `CFG` block at the top of `index.html` (slice speed, pin
 
 ## Built with
 
-Plain HTML, canvas and JavaScript in one file, with [MediaPipe Hand Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker) for the hand tracking.
+Plain HTML, canvas and JavaScript, with the fruit drawn in code. It uses [MediaPipe Hand Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker) for the hand tracking and the [Bowlby One](https://fonts.google.com/specimen/Bowlby+One) font (license in `fonts/OFL.txt`).
