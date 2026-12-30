@@ -10,7 +10,7 @@ A fruit slicing game you play with your hands through your webcam. No controller
 - **Slice:** swipe your index finger fast through fruit (+1 each)
 - **Combo:** slice 3 or more fruit in one swipe for a bonus
 - **Grab:** pinch on a star to catch it (+5)
-- **Freeze:** every fruit you slice fills the bar at the bottom. At 10, pinch and hold (or tap the bar) to slow everything down for 5 seconds
+- **Freeze:** every fruit you slice fills the bar at the bottom. At 10, pinch and hold (or tap the bar) to slow everything down for 7 seconds
 - **Avoid:** bombs. Slicing one costs a life, and so does letting fruit fall
 - **Pause:** when playing with the camera, take your hand out of view and the game waits for you
 
