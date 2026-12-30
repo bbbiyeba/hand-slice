@@ -47,10 +47,21 @@
   #panel .go { color: #f2c51f; font-weight: 600; }
   #panel .small { font-size: max(12px, .72em); margin: 0; }
   #panel a { color: inherit; pointer-events: auto; }
+  #freeze { position: fixed; left: 50%; bottom: calc(var(--b) + 6px); transform: translateX(-50%); pointer-events: none;
+    width: min(380px, calc(100% - var(--l) - var(--r))); height: 34px; box-sizing: border-box; overflow: hidden;
+    border: 2px solid #a9dbe8; background: rgba(20,30,20,.72); }
+  #freeze[hidden] { display: none; }
+  #fill { position: absolute; inset: 0; background: #2f6b80; transform: scaleX(0); transform-origin: left; }
+  #freeze.ready #fill { background: #a9dbe8; }
+  #freezeText { position: relative; display: block; text-align: center; font-size: 14px; font-weight: 600; line-height: 30px; }
+  #freeze.ready #freezeText { color: #16211a; }
+  @media (max-height: 400px) and (min-width: 540px) {   /* phones held sideways: rules in two columns */
+    #panel ul { display: grid; grid-template-columns: auto auto; column-gap: 1.6em; }
+  }
   @media (max-height: 300px) {            /* small phones held sideways */
     #panel { line-height: 1.25; }
-    #panel h1.cut { font-size: 2.2em; margin-bottom: .25em; }
-    #panel ul { margin-bottom: .4em; }
+    #panel h1.cut { font-size: 2.2em; margin-bottom: .6em; }
+    #panel ul { margin-bottom: .4em; column-gap: 1em; }
     #panel li { margin: 0; }
     #panel p { margin-bottom: .2em; }
   }
@@ -62,6 +73,7 @@
 <video id="cam" playsinline muted></video>
 <canvas id="game"></canvas>
 <div id="hud"><div><div id="score">0</div><div id="best"></div></div><div id="lives"></div></div>
+<div id="freeze" hidden><div id="fill"></div><span id="freezeText"></span></div>
 <div id="panel"></div>
 <div id="status">Loading hand tracking…</div>
 
@@ -83,6 +95,10 @@ const CFG = {
   handLostPause: 1000,  // ms without a hand before the game pauses (camera only)
   resumeDelay: 0.8,     // seconds of "Ready" after the hand comes back
   comboMin: 3,          // fruit in one swipe needed for a combo bonus
+  freezeFruit: 10,      // fruit to slice to fill the freeze bar
+  freezeTime: 5,        // seconds a freeze lasts
+  freezeSpeed: 0.4,     // game speed while frozen (1 = normal)
+  freezeHold: 0.4,      // seconds to hold a pinch to use a full bar
   comboGap: 150,        // ms without a position sample that ends a swipe (mouse stopped moving)
 };
 const MP_VERSION = "0.10.14";
@@ -125,6 +141,7 @@ let score = 0, lives = CFG.startLives, best = 0;
 let objects = [], particles = [], halves = [], popups = [];
 let spawnTimer = 0, stateTime = 0, flash = 0;
 let trackerReady = false, cameraOk = false;
+let charge = 0, freezeT = 0, freezeHold = 0;   // fruit banked toward a freeze, seconds of freeze left, pinch-hold timer
 let startHold = 0, paused = false, resumeT = 0, nextHandId = 0;
 const hands = new Map();        // key -> hand state ("cam…" = camera, "mouse", "touch…" = finger on the screen)
 const isCam = key => key.startsWith("cam");
@@ -233,6 +250,13 @@ const ART = {
     ring(7, a => line(g, "#ef5b2a", .08, [[.5 + Math.cos(a) * .1, -1.04 + Math.sin(a) * .1], [.5, -1.04], [.5 + Math.cos(a) * .24, -1.04 + Math.sin(a) * .24]]));
     line(g, "#d8412f", .17, [[-.3, -.18], [0, .12], [.3, .42]]); line(g, "#d8412f", .17, [[.3, -.18], [0, .12], [-.3, .42]]);
   },
+  ice(g) {
+    ring(6, a => {
+      const c = Math.cos(a), n = Math.sin(a), at = (r, t) => [c * r - n * t, n * r + c * t];
+      line(g, "#a9dbe8", .15, [[0, 0], at(.5, 0), at(1, 0)]);
+      line(g, "#a9dbe8", .13, [at(.85, .3), at(.7, .15), at(.55, 0)]); line(g, "#a9dbe8", .13, [at(.85, -.3), at(.7, -.15), at(.55, 0)]);
+    });
+  },
   star(g) {
     g.beginPath();
     for (let i = 0; i < 10; i++) { const a = i * Math.PI / 5 - Math.PI / 2, r = i % 2 ? .45 : .95; g.lineTo(Math.cos(a) * r, Math.sin(a) * r); }
@@ -305,6 +329,18 @@ function touchMove(e) {
   if (!hands.has(key)) return;
   updateHand(key, e.clientX, e.clientY, touchHolds.has(key) && state !== "playing" ? 0 : 1, performance.now());
 }
+// A tap (not a swipe that happens to start there) on the full bar uses it.
+const freezeEl = document.getElementById("freeze");
+let barTap = null;
+function onBar(e) {
+  const b = freezeEl.getBoundingClientRect();        // a little taller than it looks, to be easy to hit
+  return b.width && e.clientX >= b.left && e.clientX <= b.right && e.clientY >= b.top - 10 && e.clientY <= b.bottom + 10;
+}
+canvas.addEventListener("pointerdown", e => { barTap = onBar(e) ? { id: e.pointerId, x: e.clientX, y: e.clientY } : null; });
+window.addEventListener("pointerup", e => {
+  if (barTap && barTap.id === e.pointerId && onBar(e) && Math.hypot(e.clientX - barTap.x, e.clientY - barTap.y) < 20) useFreeze();
+  barTap = null;
+});
 function touchEnd(e) {
   const key = "touch" + e.pointerId, h = hands.get(key);
   if (h) settleCombo(h);
@@ -397,12 +433,16 @@ function startGame() {
   state = "playing"; stateTime = 0;
   score = 0; lives = CFG.startLives;
   objects = []; particles = []; halves = []; popups = []; spawnTimer = 0.6;
-  paused = false; resumeT = 0;
+  paused = false; resumeT = 0; charge = 0; freezeT = 0; freezeHold = 0;
   for (const h of hands.values()) { h.combo = 0; h.bombed = false; }
 }
 function endGame() {
-  state = "over"; stateTime = 0;
+  state = "over"; stateTime = 0; freezeT = 0; freezeHold = 0;
   if (score > best) { best = score; try { localStorage.setItem("handslice-best", String(best)); } catch {} }
+}
+function useFreeze() {
+  if (state !== "playing" || paused || resumeT > 0 || charge < CFG.freezeFruit) return;
+  charge = 0; freezeHold = 0; freezeT = CFG.freezeTime;
 }
 function loseLife() {
   lives--; flash = 1;
@@ -461,6 +501,7 @@ function slice(h, ax, ay, bx, by) {
       loseLife();
     } else {
       score++;
+      if (freezeT <= 0) charge = Math.min(CFG.freezeFruit, charge + 1);   // the bar refills once a freeze is over
       burst(o.x, o.y, o.c, 18);
       popup(o.x, o.y, "+1", "#fff");
       h.combo++; h.comboX = o.x; h.comboY = o.y;
@@ -515,6 +556,14 @@ function update(dt, now) {
   }
   if (paused) return;
   if (resumeT > 0) { resumeT -= dt; return; }
+
+  if (state === "playing") {
+    let holding = false;
+    for (const [k, h] of hands) if (h.pinch && (!isCam(k) || now - h.seen < 400)) holding = true;
+    freezeHold = holding && charge >= CFG.freezeFruit ? freezeHold + dt : 0;
+    if (freezeHold >= CFG.freezeHold) useFreeze();
+  }
+  if (freezeT > 0) { freezeT -= dt; dt *= CFG.freezeSpeed; }   // everything below runs in slow motion
 
   if (state === "playing") {
     spawnTimer -= dt;
@@ -578,6 +627,14 @@ function draw(now) {
   }
   ctx.globalAlpha = 1;
 
+  if (freezeT > 0) {                               // cold tint and icicles, melting away at the end
+    const a = Math.min(1, freezeT * 2);
+    ctx.fillStyle = `rgba(169,219,232,${a * 0.13})`; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = `rgba(169,219,232,${a * 0.4})`; ctx.beginPath(); ctx.moveTo(0, 0);
+    for (let i = 0, x = 0; x < W; i++, x += 26) { ctx.lineTo(x + 13, H * (0.03 + 0.07 * Math.abs(Math.sin(i * 2.3))) * a); ctx.lineTo(x + 26, 0); }
+    ctx.fill();
+  }
+
   // Hands
   for (const [k, h] of hands) {
     if (isCam(k) && now - h.seen > 400) continue;
@@ -612,11 +669,12 @@ function draw(now) {
   if (flash > 0) { ctx.fillStyle = `rgba(255,40,40,${flash * 0.35})`; ctx.fillRect(0, 0, W, H); }
 
   if (state !== "playing" || paused || resumeT > 0) { ctx.fillStyle = "rgba(20,30,20,.72)"; ctx.fillRect(0, 0, W, H); }
-  if (startHold > 0) for (const h of hands.values()) if (h.pinch) {   // start-hold progress ring, above the overlay
+  const hold = Math.max(startHold / CFG.startHold, freezeHold / CFG.freezeHold);
+  if (hold > 0) for (const h of hands.values()) if (h.pinch) {   // hold progress ring, above the overlay
     ctx.strokeStyle = "#f2c51f"; ctx.lineWidth = 5; ctx.lineCap = "round";
-    ctx.beginPath(); ctx.arc(h.x, h.y, 30, -Math.PI / 2, -Math.PI / 2 + 6.28 * Math.min(1, startHold / CFG.startHold)); ctx.stroke();
+    ctx.beginPath(); ctx.arc(h.x, h.y, 30, -Math.PI / 2, -Math.PI / 2 + 6.28 * Math.min(1, hold)); ctx.stroke();
   }
-  drawText();
+  drawText(); drawFreeze();
 }
 
 // Score, lives and menus are page elements. Only touch them when something changed.
@@ -624,13 +682,27 @@ const hudEl = document.getElementById("hud"), panelEl = document.getElementById(
 const scoreEl = document.getElementById("score"), bestEl = document.getElementById("best"), livesEl = document.getElementById("lives");
 const HOLD = touchScreen ? "touch and hold" : "click and hold";
 const MENU = `<h1 class="cut"><span>Hand Slice</span><span aria-hidden="true">Hand Slice</span></h1><ul>
-  <li>${icon("watermelon")}<span>Swipe your index finger fast to slice fruit</span></li>
-  <li>${icon("strawberry-cut")}<span>Slice 3 or more in one swipe for a combo</span></li>
-  <li>${icon("star")}<span>${touchScreen ? "Pinch or tap" : "Pinch"} a star to grab it for 5 points</span></li>
-  <li>${icon("bomb")}<span>Don't slice bombs, and don't let fruit fall</span></li></ul>
+  <li>${icon("watermelon")}<span>Swipe your finger fast to slice fruit</span></li>
+  <li>${icon("strawberry-cut")}<span>Slice 3 or more at once for a combo</span></li>
+  <li>${icon("star")}<span>${touchScreen ? "Pinch or tap" : "Pinch"} a star for 5 points</span></li>
+  <li>${icon("ice")}<span>Slice ${CFG.freezeFruit} fruit, then ${touchScreen ? "tap the bar" : "pinch and hold"} to freeze</span></li>
+  <li>${icon("bomb")}<span>Don't slice bombs or drop fruit</span></li></ul>
   <p class="go">Pinch and hold (or ${HOLD}) to start</p>
   <p class="small">Your camera video stays on your device. <a href="privacy.html">Privacy</a></p>`;
 const HEART = '<path d="M12 21C5 15.5 2 12 2 8a5.2 5.2 0 0 1 10-2 5.2 5.2 0 0 1 10 2c0 4-3 7.5-10 13z"/>';
+const fillEl = document.getElementById("fill"), freezeTextEl = document.getElementById("freezeText");
+const FREEZE_READY = touchScreen ? "Tap here, or pinch and hold, to freeze" : `Pinch and hold (or ${HOLD}) to freeze`;
+let freezeShown = "";
+function drawFreeze() {
+  const on = freezeT > 0, ready = charge >= CFG.freezeFruit, playing = state === "playing";
+  const key = playing + (on ? "on" + freezeT.toFixed(2) : "" + charge);
+  if (key === freezeShown) return;
+  freezeShown = key;
+  freezeEl.hidden = !playing; statusEl.hidden = playing;       // they share the bottom of the screen
+  freezeEl.className = on ? "on" : ready ? "ready" : "";
+  fillEl.style.transform = `scaleX(${on ? freezeT / CFG.freezeTime : charge / CFG.freezeFruit})`;
+  freezeTextEl.textContent = on ? "Frozen" : ready ? FREEZE_READY : `Freeze ${charge}/${CFG.freezeFruit}`;
+}
 let shown = "";
 function drawText() {
   const panel = state === "menu" ? MENU
@@ -661,7 +733,7 @@ requestAnimationFrame(frame);
 initTracking();
 
 // Exposed for tinkering in the browser console.
-window.game = { CFG, get state() { return state; }, get score() { return score; }, get lives() { return lives; }, get objects() { return objects; }, get paused() { return paused; }, startGame };
+window.game = { CFG, get state() { return state; }, get score() { return score; }, get lives() { return lives; }, get objects() { return objects; }, get paused() { return paused; }, get charge() { return charge; }, get freezeT() { return freezeT; }, startGame };
 </script>
 </body>
 </html>
